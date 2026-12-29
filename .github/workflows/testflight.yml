@@ -1,6 +1,12 @@
 name: TestFlight / App Store (reusable)
 
 on:
+  workflow_dispatch:
+    inputs:
+      schema_blob:
+        description: "Import to CloudKit Development only: approved Git blob ID of app/cloudkit-schema/schema.ckdb on GitLab main"
+        required: true
+        type: string
   workflow_call:
     inputs:
       lane:         { required: true,  type: string }
@@ -20,7 +26,33 @@ env:
   GITLAB_PROJECT: yashasg/bakery-pricing-calculator
 
 jobs:
+  import-development:
+    if: ${{ inputs.schema_blob != '' && github.ref == 'refs/heads/main' }}
+    name: Import approved CloudKit Development schema
+    runs-on: xcode-27
+    timeout-minutes: 10
+    concurrency: cloudkit-development
+    steps:
+      - name: Fetch and verify the approved snapshot
+        env:
+          GITLAB_PAT: ${{ secrets.GITLAB_PAT }}
+          APPROVED_BLOB: ${{ inputs.schema_blob }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch main "https://gitlab-token:${GITLAB_PAT}@gitlab.com/${GITLAB_PROJECT}" .
+          test "$(git hash-object app/cloudkit-schema/schema.ckdb)" = "$APPROVED_BLOB" || { echo "::error::Schema approval does not match main."; exit 1; }
+      - uses: yashasg/bakery-pricing-calculator/.github/actions/setup-fastlane@main
+      - name: Validate and import into Development
+        working-directory: app
+        env:
+          CLOUDKIT_MANAGEMENT_TOKEN: ${{ secrets.CLOUDKIT_MANAGEMENT_TOKEN }}
+          FASTLANE_TEAM_ID: ${{ vars.FASTLANE_TEAM_ID }}
+        run: |
+          export DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          bundle exec fastlane cloudkit_schema mode:import
+
   testflight:
+    if: ${{ inputs.lane == 'beta' || inputs.lane == 'release' }}
     name: ${{ inputs.lane == 'release' && 'App Store Release' || 'TestFlight' }}
     runs-on: xcode-27
     timeout-minutes: 60
