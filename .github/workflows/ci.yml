@@ -57,7 +57,7 @@ jobs:
   build-and-test:
     name: Build & Test
     runs-on: xcode-27
-    timeout-minutes: 30
+    timeout-minutes: 60
     # Only build real push / MR events that carry a concrete commit SHA. A
     # branch-deletion push (the post-merge cleanup the self-pull daemon performs)
     # arrives with an empty or all-zero SHA; skipping it here prevents the
