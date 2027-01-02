@@ -17,6 +17,8 @@ concurrency:
 
 env:
   XCODE_VERSION: "27.1"
+  # Bundler pins Fastlane. Its post-run update check can stall after Xcode succeeds.
+  FASTLANE_SKIP_UPDATE_CHECK: "1"
   DERIVED_DATA_PATH: ${{ github.workspace }}/build/app/xcode-derived-data
   MODULE_CACHE: /Users/runner/Library/Developer/Xcode/DerivedData/ModuleCache.noindex
   BRANCH: ${{ github.event.client_payload.branch }}
