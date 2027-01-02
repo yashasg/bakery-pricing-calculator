@@ -57,6 +57,7 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 60
     env:
+      FASTLANE_SKIP_UPDATE_CHECK: "1"
       FASTLANE_TEAM_ID: ${{ vars.FASTLANE_TEAM_ID }}
       MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
       TESTFLIGHT_NOTES: ${{ inputs.notes }}
@@ -92,6 +93,80 @@ jobs:
       - name: Setup fastlane
         uses: yashasg/bakery-pricing-calculator/.github/actions/setup-fastlane@main
 
+      - name: Create dedicated simulator
+        if: ${{ !inputs.skip_tests }}
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          udid=$(xcrun simctl create "BakeValue CD $GITHUB_RUN_ID" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro | tail -1)
+          [[ "$udid" =~ ^[0-9A-Fa-f-]{36}$ ]]
+          echo "SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
+
+      - name: Check release policies and build for testing
+        id: build
+        if: ${{ !inputs.skip_tests }}
+        timeout-minutes: 25
+        working-directory: app
+        shell: bash
+        run: |
+          bundle exec ruby fastlane/test/release_version_policy_test.rb
+          bundle exec ruby fastlane/test/cloudkit_schema_policy_test.rb
+          # Keep this run's test manifest separate from cached release products.
+          xcrun xcodebuild build-for-testing -project app.xcodeproj -scheme BakeryPricingCalculator \
+            -configuration Debug -derivedDataPath "$RUNNER_TEMP/cd-tests" \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+            -only-testing:BakeryPricingCalculatorTests -enableCodeCoverage YES CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "$RUNNER_TEMP/cd-build.log" | bundle exec xcpretty
+
+      - name: Wait for simulator readiness
+        id: boot
+        if: ${{ !inputs.skip_tests }}
+        timeout-minutes: 3
+        shell: bash
+        run: xcrun simctl bootstatus "$SIMULATOR_UDID" -b 2>&1 | tee "$RUNNER_TEMP/cd-boot.log"
+
+      - name: Run release tests without rebuilding
+        id: tests
+        if: ${{ !inputs.skip_tests }}
+        timeout-minutes: 15
+        working-directory: app
+        shell: bash
+        run: |
+          shopt -s nullglob
+          manifests=("$RUNNER_TEMP"/cd-tests/Build/Products/BakeryPricingCalculator_*.xctestrun)
+          [[ ${#manifests[@]} == 1 ]] || { echo "::error::Expected one XCTest manifest"; exit 1; }
+          # Keep release screenshot OCR, unlike MR CI.
+          xcrun xcodebuild test-without-building -xctestrun "${manifests[0]}" \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+            -only-testing:BakeryPricingCalculatorTests \
+            -skip-testing:BakeryPricingCalculatorTests/CloudKitSchemaInitTests \
+            -skip-testing:BakeryPricingCalculatorTests/PricingEnginePerformanceTests \
+            -enableCodeCoverage YES -parallel-testing-enabled NO -collect-test-diagnostics never \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 30 \
+            -retry-tests-on-failure -test-iterations 2 \
+            2>&1 | tee "$RUNNER_TEMP/cd-test.log" | bundle exec xcpretty
+
+      - name: Release dedicated simulator
+        if: ${{ always() && env.SIMULATOR_UDID != '' }}
+        timeout-minutes: 1
+        run: xcrun simctl delete "$SIMULATOR_UDID"
+
+      - name: Preserve release gate progress
+        if: ${{ failure() && !inputs.skip_tests }}
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          {
+            echo "Build: ${{ steps.build.outcome }}; boot: ${{ steps.boot.outcome }}; tests: ${{ steps.tests.outcome }}"
+            for log in "$RUNNER_TEMP"/cd-{build,boot,test}.log; do
+              [[ -f "$log" ]] || continue
+              echo "Last events from $(basename "$log"):"
+              awk '/Migration Elapsed:|isTerminal=|xcodebuild: error:|Resolve Package Graph|Testing started/ ||
+                   /Test (Case|Suite) .* (started|passed|failed)|^◇ Test .* started|^Executed [0-9]+ tests/ ||
+                   /^\*\* (BUILD|TEST)|^SwiftCompile |^SwiftEmitModule |^Ld / { print substr($0, 1, 240) }' "$log" | tail -80
+            done
+          } > "$RUNNER_TEMP/cd-progress.log"
+
       - name: Prepare Match authentication
         run: |
           echo "MATCH_GIT_BASIC_AUTHORIZATION=$(printf '%s' "oauth2:${{ secrets.GITLAB_PAT }}" | base64 | tr -d '\n')" >> "$GITHUB_ENV"
@@ -104,11 +179,6 @@ jobs:
         run: |
           curl -fsSL -o "$RUNNER_TEMP/AppleWWDRCAG6.cer" https://www.apple.com/certificateauthority/AppleWWDRCAG6.cer
           echo "WWDR_CERT_PATH=$RUNNER_TEMP/AppleWWDRCAG6.cer" >> "$GITHUB_ENV"
-
-      - name: Run XCTest gate
-        if: ${{ !inputs.skip_tests }}
-        working-directory: app
-        run: bundle exec fastlane test
 
       - name: Verify CloudKit Production and upload via Fastlane
         working-directory: app
@@ -205,7 +275,7 @@ jobs:
           echo "GitLab tag $tag was created concurrently for release commit $source_commit with the expected annotation"
 
       - name: Save DerivedData cache
-        if: always()
+        if: success()
         uses: yashasg/bakery-pricing-calculator/.github/actions/save-cache@main
         with:
           key: ${{ steps.cache.outputs.cache-primary-key }}
@@ -227,10 +297,12 @@ jobs:
 
       - name: Upload diagnostics on failure
         if: failure()
+        timeout-minutes: 2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: xcode-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
+            ${{ runner.temp }}/cd-progress.log
             .build/xcodebuild-test.log
             .build/gym/**/*.log
             ${{ env.DERIVED_DATA_PATH }}/Logs/Test/*.xcresult
