@@ -24,7 +24,6 @@ env:
   BRANCH: ${{ github.event.client_payload.branch }}
   CACHE_BASE: derived-data-iOS-xcode27.1-
   CI_SERVER_URL: https://gitlab.com
-  SIMULATOR_NAME: iPhone 18 Pro
 
 jobs:
   build-and-test:
@@ -58,7 +57,7 @@ jobs:
 
       - name: Restore DerivedData cache
         id: cache-derived-data
-        timeout-minutes: 4
+        timeout-minutes: 3
         uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae
         with:
           path: |
@@ -70,12 +69,22 @@ jobs:
             ${{ env.CACHE_BASE }}main-
 
       - name: Set up Ruby and install gems
-        timeout-minutes: 4
+        timeout-minutes: 3
         uses: ruby/setup-ruby@v1
         with:
           ruby-version: .ruby-version
           bundler-cache: true
           working-directory: app
+
+      - name: Create dedicated simulator
+        id: simulator
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          udid=$(xcrun simctl create "BakeValue CI $GITHUB_RUN_ID" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro | tail -1)
+          [[ "$udid" =~ ^[0-9A-Fa-f-]{36}$ ]]
+          echo "SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
+          echo "DESTINATION=platform=iOS Simulator,id=$udid" >> "$GITHUB_ENV"
 
       - name: Lint and build for testing
         id: build
@@ -84,6 +93,12 @@ jobs:
         shell: bash
         run: bundle exec fastlane ci phase:build 2>&1 | tee "$RUNNER_TEMP/ci-build.log"
 
+      - name: Wait for simulator readiness
+        id: boot
+        timeout-minutes: 3
+        shell: bash
+        run: xcrun simctl bootstatus "$SIMULATOR_UDID" -b 2>&1 | tee "$RUNNER_TEMP/ci-boot.log"
+
       - name: Run tests without rebuilding
         id: tests
         timeout-minutes: 15
@@ -91,11 +106,16 @@ jobs:
         shell: bash
         run: bundle exec fastlane ci phase:test 2>&1 | tee "$RUNNER_TEMP/ci-test.log"
 
+      - name: Release dedicated simulator
+        if: ${{ always() && env.SIMULATOR_UDID != '' }}
+        timeout-minutes: 1
+        run: xcrun simctl delete "$SIMULATOR_UDID"
+
       - name: Report result to GitLab
-        if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.simulator.outcome != 'skipped' }}
         timeout-minutes: 2
         working-directory: app
-        run: bundle exec fastlane ci_status failed:${{ steps.build.outcome != 'success' || steps.tests.outcome != 'success' }}
+        run: bundle exec fastlane ci_status failed:${{ job.status != 'success' || steps.tests.outcome != 'success' }}
         env:
           GITLAB_PROJECT_ID: ${{ github.event.client_payload.project_id }}
           GITLAB_SHA: ${{ github.event.client_payload.sha }}
@@ -110,12 +130,13 @@ jobs:
         run: |
           # The runner repo is public. Keep phase and test progress, not raw logs or source excerpts.
           {
-            echo "Build: ${{ steps.build.outcome }}; tests: ${{ steps.tests.outcome }}"
-            for log in "$RUNNER_TEMP"/ci-{build,test}.log "$HOME"/Library/Logs/scan/*.log; do
+            echo "Build: ${{ steps.build.outcome }}; boot: ${{ steps.boot.outcome }}; tests: ${{ steps.tests.outcome }}"
+            for log in "$RUNNER_TEMP"/ci-{build,boot,test}.log "$HOME"/Library/Logs/scan/*.log; do
               [[ -f "$log" ]] || continue
               echo "Last events from $(basename "$log"):"
               awk '
                 /Step: |Booting iPhone|Resolving Swift Package|Testing started|Test build Succeeded/ ||
+                /Migration Elapsed:|isTerminal=|xcodebuild: error:|Resolving Package Graph/ ||
                 /Test (Case|Suite) .* (started|passed|failed)|^◇ Test .* started|^Executed [0-9]+ tests/ ||
                 /^\*\* (BUILD|TEST)|^SwiftCompile |^SwiftEmitModule |^Ld / {
                   print substr($0, 1, 240)
